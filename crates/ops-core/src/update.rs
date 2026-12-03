@@ -1638,4 +1638,14 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn http_client_supports_socks5h_proxy() {
+        let proxy = reqwest::Proxy::all("socks5h://100.113.26.120:11080")
+            .expect("socks5h proxy scheme should be supported");
+        let _client = reqwest::Client::builder()
+            .proxy(proxy)
+            .build()
+            .expect("reqwest::Client with socks5h proxy should build");
+    }
 }
