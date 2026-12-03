@@ -1,3 +1,4 @@
+use crate::alerts::{evaluate_alerts, rollup_severity};
 use crate::collectors::host::run_spin_probe;
 use crate::collectors::logs::fetch_unit_logs;
 use crate::store::Store;
@@ -237,6 +238,16 @@ async fn trigger_spin_probe(
         snap.keepalive.throttled_suspected =
             snap.keepalive.local_steal_pct >= steal_warn_pct || result.throttled;
         snap.keepalive.last_spin_probe = Some(result.clone());
+        snap.alerts = evaluate_alerts(
+            &state.config,
+            &snap.services,
+            &snap.network,
+            &snap.keepalive,
+            &snap.storage,
+            &snap.fleet,
+            result.checked_at,
+        );
+        snap.overall = rollup_severity(&snap.alerts);
     }
     Ok(Json(result))
 }

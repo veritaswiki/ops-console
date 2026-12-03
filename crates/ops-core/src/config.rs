@@ -224,6 +224,7 @@ struct SsotInventoryFile {
 #[derive(Debug, Deserialize)]
 struct SsotHostEntry {
     display_name: Option<String>,
+    #[serde(default)]
     ip: String,
     tailscale_ip: Option<String>,
     #[serde(default = "default_ssh_port")]
@@ -377,8 +378,12 @@ impl OpsConfig {
             }
         }
 
-        for node in &self.fleet.nodes {
-            if node.id.trim().is_empty() {
+        for node in &mut self.fleet.nodes {
+            node.id = node.id.trim().to_string();
+            node.ip = node.ip.trim().to_string();
+            node.ssh_user = node.ssh_user.trim().to_string();
+            trim_non_empty(&mut node.tailscale_ip);
+            if node.id.is_empty() {
                 bail!("fleet node id must not be empty");
             }
             if node.managed {
@@ -469,6 +474,39 @@ hosts:
         assert_eq!(nodes[0].ssh_user, "ops");
         assert_eq!(nodes[1].display_name, "edge-2");
         assert_eq!(nodes[1].ssh_user, "root");
+    }
+
+    #[test]
+    fn normalizes_blank_tailscale_ip_and_accepts_tailscale_only_ssot_host() {
+        let inv_yaml = r#"
+hosts:
+  ts-only-node:
+    tailscale_ip: 100.64.0.42
+    role: workstation
+    managed: true
+"#;
+        let loaded = parse_ssot_inventory_str(inv_yaml).unwrap();
+        let mut cfg = OpsConfig::default();
+        cfg.fleet.nodes = loaded;
+        cfg.fleet.nodes.push(FleetNodeConfig {
+            id: "  edge-blank-ts  ".into(),
+            display_name: "Edge Blank TS".into(),
+            ip: " 198.51.100.25 ".into(),
+            tailscale_ip: Some("   ".into()),
+            ssh_port: 22,
+            ssh_user: " root ".into(),
+            role: "relay".into(),
+            managed: true,
+        });
+        cfg.normalize_and_validate().unwrap();
+        assert_eq!(cfg.fleet.nodes[0].ip, "");
+        assert_eq!(
+            cfg.fleet.nodes[0].tailscale_ip.as_deref(),
+            Some("100.64.0.42")
+        );
+        assert_eq!(cfg.fleet.nodes[1].id, "edge-blank-ts");
+        assert_eq!(cfg.fleet.nodes[1].ip, "198.51.100.25");
+        assert_eq!(cfg.fleet.nodes[1].tailscale_ip, None);
     }
 
     #[test]

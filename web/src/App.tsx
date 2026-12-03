@@ -181,7 +181,10 @@ export function App() {
         <KeepaliveView
           keepalive={snap.keepalive}
           spinOverride={spinResult}
-          onSpinResult={setSpinResult}
+          onSpinResult={(res) => {
+            setSpinResult(res);
+            void loadSnapshot();
+          }}
           onAuthError={handleAuthError}
         />
       )}
