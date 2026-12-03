@@ -1,0 +1,77 @@
+# Ops Console v1.0.0 — Sanitized Example Configuration
+# Copy to ops-console.yaml (gitignored) and customize for your host.
+
+server:
+  host: "127.0.0.1"
+  port: 4320
+  data_dir: "./data"
+  sample_interval_secs: 30
+  fleet_poll_interval_secs: 60
+
+security:
+  read_only: true
+  # Or pass via OPS_API_TOKEN / OPS_PROBE_TOKEN env vars
+  api_token: null
+  probe_token: null
+
+local:
+  xdg_runtime_dir: "/run/user/1000"
+  system_units:
+    - "tailscaled.service"
+    - "postgresql@16-main.service"
+  user_units:
+    - "mihomo.service"
+    - "syncthing.service"
+  http_probes:
+    - name: "api-gateway"
+      url: "http://127.0.0.1:3426/"
+      ok_codes: [200, 401, 404]
+    - name: "memory-server"
+      url: "http://127.0.0.1:14242/health"
+      ok_codes: [200]
+    - name: "mcp-gateway"
+      url: "http://127.0.0.1:18080/"
+      ok_codes: [200, 401, 404]
+  mihomo_controller: "http://127.0.0.1:19090"
+
+keepalive:
+  enabled: false
+  ssh_target: "root@100.64.0.2"
+  ssh_port: 22
+  ssh_key: "/home/user/.ssh/id_ed25519"
+  remote_service: "cloud-keepalive"
+  steal_warn_pct: 35.0
+
+storage:
+  mounts:
+    - "/"
+    - "/data"
+  warn_pct: 80
+  critical_pct: 90
+  backup_dir: "/data/backups/daily"
+  backup_max_age_hours: 26.0
+  protected_paths:
+    - "/data/primary-repo"
+  audit_paths:
+    - tier: "A"
+      path: "/home/user/.cache/uv"
+      reason: "Package manager cache (safe to clean)"
+    - tier: "B"
+      path: "/data/cargo-target"
+      reason: "Rust build artifacts (rebuildable)"
+    - tier: "C"
+      path: "/data/primary-repo"
+      reason: "Active workspace (protected)"
+
+fleet:
+  inventory_path: "/path/to/ops-infra/fleet/inventory.yaml"
+  ssh_key: "/home/user/.ssh/id_relay"
+  ssh_timeout_secs: 5
+  nodes: []
+
+logs:
+  allowed_units:
+    - "ssh"
+    - "tailscaled"
+    - "mihomo"
+  default_lines: 100

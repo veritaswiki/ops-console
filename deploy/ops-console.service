@@ -1,0 +1,16 @@
+[Unit]
+Description=Ops Console Control Plane (Rust, Read-Only First)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ops-console --config /etc/ops-console/ops-console.yaml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ops-console
+
+[Install]
+WantedBy=multi-user.target

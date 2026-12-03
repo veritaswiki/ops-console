@@ -1,0 +1,17 @@
+[Unit]
+Description=Ops Probe Lightweight Telemetry Agent (Exponential Backoff)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=OPS_SERVER_URL=http://100.64.0.1:4320
+Environment=OPS_INTERVAL_SECS=30
+Environment=OPS_MAX_BACKOFF_SECS=600
+ExecStart=/usr/local/bin/ops-probe
+Restart=on-failure
+RestartSec=10
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target

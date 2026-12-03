@@ -1,27 +1,15 @@
-# Dependencies
-node_modules/
-
-# Runtime data & local state
-data/
+/target
+/Cargo.lock
+/data/
+/ops-console.yaml
+/ops-console.local.yaml
+/web/node_modules/
+/web/dist/
+/.worktrees/
+/.claude/worktrees/
+/.amp/
+*.db
+*.db-wal
+*.db-shm
 *.log
-*.jsonl
-*.sqlite
-*.sqlite-*
-
-# Local configuration & secrets
-config.local.json
-.env
-.env.*
-*.pem
-*.key
-
-# Backups & temporary files
-*.bak
 .DS_Store
-
-# Test coverage
-coverage/
-
-# AI agent isolated worktrees (prevents accidental nested gitlinks)
-.worktrees/
-.claude/worktrees/
