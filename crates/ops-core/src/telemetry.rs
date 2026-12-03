@@ -1,5 +1,73 @@
 use anyhow::{Result, bail};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::fmt;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SshHostKeyPolicy {
+    Strict,
+    #[default]
+    AcceptNew,
+}
+
+impl SshHostKeyPolicy {
+    pub fn as_ssh_option(self) -> &'static str {
+        match self {
+            Self::Strict => "StrictHostKeyChecking=yes",
+            Self::AcceptNew => "StrictHostKeyChecking=accept-new",
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Strict => "yes",
+            Self::AcceptNew => "accept-new",
+        }
+    }
+}
+
+impl Serialize for SshHostKeyPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_config_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SshHostKeyPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PolicyVisitor;
+
+        impl de::Visitor<'_> for PolicyVisitor {
+            type Value = SshHostKeyPolicy;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(r#""yes" or "accept-new""#)
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                if v {
+                    Ok(SshHostKeyPolicy::Strict)
+                } else {
+                    Err(E::custom(
+                        "disabling SSH host key checking (false/no) is not permitted; use \"yes\" or \"accept-new\"",
+                    ))
+                }
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "yes" | "strict" | "true" => Ok(SshHostKeyPolicy::Strict),
+                    "accept-new" | "accept_new" => Ok(SshHostKeyPolicy::AcceptNew),
+                    "no" | "off" | "false" => Err(E::custom(
+                        "disabling SSH host key checking is not permitted; use \"yes\" or \"accept-new\"",
+                    )),
+                    other => Err(E::unknown_variant(other, &["yes", "accept-new"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(PolicyVisitor)
+    }
+}
 
 pub const BYTES_PER_MIB: f64 = 1_048_576.0;
 pub const BYTES_PER_GIB: f64 = 1_073_741_824.0;

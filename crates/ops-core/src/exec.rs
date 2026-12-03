@@ -1,4 +1,4 @@
-pub use crate::telemetry::validate_ssh_target;
+pub use crate::telemetry::{SshHostKeyPolicy, validate_ssh_target};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,21 +12,6 @@ pub struct CmdOutput {
     pub status_code: i32,
     pub stdout: String,
     pub stderr: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SshHostKeyPolicy {
-    Strict,
-    AcceptNew,
-}
-
-impl SshHostKeyPolicy {
-    fn as_ssh_option(self) -> &'static str {
-        match self {
-            Self::Strict => "StrictHostKeyChecking=yes",
-            Self::AcceptNew => "StrictHostKeyChecking=accept-new",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

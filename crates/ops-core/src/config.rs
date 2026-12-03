@@ -1,5 +1,7 @@
 use crate::model::StorageTier;
-use crate::telemetry::{is_valid_unit_name, strip_service_suffix, validate_ssh_target};
+use crate::telemetry::{
+    SshHostKeyPolicy, is_valid_unit_name, strip_service_suffix, validate_ssh_target,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -94,6 +96,7 @@ pub struct FleetConfig {
     pub inventory_path: Option<PathBuf>,
     pub ssh_key: Option<PathBuf>,
     pub ssh_timeout_secs: u64,
+    pub strict_host_key_checking: SshHostKeyPolicy,
     pub nodes: Vec<FleetNodeConfig>,
 }
 
@@ -201,6 +204,7 @@ impl Default for FleetConfig {
             inventory_path: None,
             ssh_key: None,
             ssh_timeout_secs: 5,
+            strict_host_key_checking: SshHostKeyPolicy::AcceptNew,
             nodes: vec![],
         }
     }
@@ -546,5 +550,30 @@ keepalive:
   ssh_target: "-oProxyCommand=id"
 "#;
         assert!(OpsConfig::from_yaml_str(bad_ssh).is_err());
+
+        let strict_yes =
+            OpsConfig::from_yaml_str("fleet:\n  strict_host_key_checking: \"yes\"\n").unwrap();
+        assert_eq!(
+            strict_yes.fleet.strict_host_key_checking,
+            SshHostKeyPolicy::Strict
+        );
+
+        let strict_bool =
+            OpsConfig::from_yaml_str("fleet:\n  strict_host_key_checking: true\n").unwrap();
+        assert_eq!(
+            strict_bool.fleet.strict_host_key_checking,
+            SshHostKeyPolicy::Strict
+        );
+
+        let accept_new =
+            OpsConfig::from_yaml_str("fleet:\n  strict_host_key_checking: \"accept-new\"\n")
+                .unwrap();
+        assert_eq!(
+            accept_new.fleet.strict_host_key_checking,
+            SshHostKeyPolicy::AcceptNew
+        );
+
+        assert!(OpsConfig::from_yaml_str("fleet:\n  strict_host_key_checking: \"no\"\n").is_err());
+        assert!(OpsConfig::from_yaml_str("fleet:\n  strict_host_key_checking: false\n").is_err());
     }
 }

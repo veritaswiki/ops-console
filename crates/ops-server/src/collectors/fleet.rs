@@ -78,9 +78,15 @@ pub async fn collect_fleet(
     }
 
     if !ssh_targets.is_empty() {
-        let ssh_futs = ssh_targets
-            .into_iter()
-            .map(|node| probe_node_via_ssh(node, cfg.ssh_key.clone(), cfg.ssh_timeout_secs));
+        let host_key_policy = cfg.strict_host_key_checking;
+        let ssh_futs = ssh_targets.into_iter().map(|node| {
+            probe_node_via_ssh(
+                node,
+                cfg.ssh_key.clone(),
+                cfg.ssh_timeout_secs,
+                host_key_policy,
+            )
+        });
         for snap in join_all(ssh_futs).await {
             updated_ssh_cache.insert(snap.id.clone(), snap.clone());
             results.push(snap);
@@ -191,6 +197,7 @@ async fn probe_node_via_ssh(
     node: FleetNodeConfig,
     ssh_key: Option<PathBuf>,
     timeout_secs: u64,
+    host_key_policy: SshHostKeyPolicy,
 ) -> FleetNodeSnapshot {
     let host_addr = node.tailscale_ip.as_deref().unwrap_or(&node.ip);
     let target = format!("{}@{}", node.ssh_user, host_addr);
@@ -212,7 +219,7 @@ async fn probe_node_via_ssh(
         identity_file: ssh_key.as_deref(),
         connect_timeout_secs: timeout_secs,
         total_timeout_secs: timeout_secs.saturating_add(3),
-        host_key_policy: SshHostKeyPolicy::AcceptNew,
+        host_key_policy,
         remote_command: probe_cmd,
     };
 
@@ -264,6 +271,7 @@ mod tests {
             inventory_path: None,
             ssh_key: None,
             ssh_timeout_secs: 5,
+            strict_host_key_checking: SshHostKeyPolicy::AcceptNew,
             nodes: vec![
                 FleetNodeConfig {
                     id: "ssh-cached".into(),

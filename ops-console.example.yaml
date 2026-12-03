@@ -67,6 +67,7 @@ fleet:
   inventory_path: "/path/to/ops-infra/fleet/inventory.yaml"
   ssh_key: "/home/user/.ssh/id_relay"
   ssh_timeout_secs: 5
+  strict_host_key_checking: "accept-new" # "accept-new" (default) or "yes"
   nodes: []
 
 logs:
