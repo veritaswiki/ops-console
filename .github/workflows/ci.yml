@@ -15,18 +15,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
 
-      - name: Build minimal embedded web UI
+      - name: Typecheck, test, and build embedded web UI
         working-directory: web
         run: |
-          npm install
+          npm ci
+          npm test
           npm run build
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust workspace tests
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Enforce workspace Clippy lints & disallowed-methods
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace & contract tests
         run: cargo test --workspace --locked || cargo test --workspace
 
       - name: Build release binaries

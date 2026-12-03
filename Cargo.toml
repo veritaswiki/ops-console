@@ -11,6 +11,15 @@ version = "1.0.0"
 edition = "2024"
 license = "MIT"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+disallowed_methods = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
