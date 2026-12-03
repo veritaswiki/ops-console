@@ -256,4 +256,89 @@ mod tests {
         assert_eq!(snap.uptime_text.as_deref(), Some("1d 1h"));
         assert_eq!(snap.services, vec!["sing-box", "caddy"]);
     }
+
+    #[tokio::test]
+    async fn reuses_cached_ssh_between_polls_while_preferring_fresh_heartbeats() {
+        let now = Utc::now();
+        let cfg = FleetConfig {
+            inventory_path: None,
+            ssh_key: None,
+            ssh_timeout_secs: 5,
+            nodes: vec![
+                FleetNodeConfig {
+                    id: "ssh-cached".into(),
+                    display_name: "SSH Cached".into(),
+                    ip: "198.51.100.10".into(),
+                    tailscale_ip: None,
+                    ssh_port: 22,
+                    ssh_user: "root".into(),
+                    role: "edge".into(),
+                    managed: true,
+                },
+                FleetNodeConfig {
+                    id: "probe-live".into(),
+                    display_name: "Probe Live".into(),
+                    ip: "198.51.100.11".into(),
+                    tailscale_ip: None,
+                    ssh_port: 22,
+                    ssh_user: "root".into(),
+                    role: "relay".into(),
+                    managed: true,
+                },
+            ],
+        };
+
+        let mut cached_ssh = HashMap::new();
+        cached_ssh.insert(
+            "ssh-cached".into(),
+            FleetNodeSnapshot {
+                id: "ssh-cached".into(),
+                display_name: "SSH Cached".into(),
+                role: "edge".into(),
+                ip: "198.51.100.10".into(),
+                tailscale_ip: None,
+                source: NodeSource::Ssh,
+                reachable: true,
+                cpu_cores: Some(2),
+                mem_used_mib: Some(200),
+                mem_total_mib: Some(1024),
+                mem_avail_mib: Some(824),
+                disk_used_pct: Some(40),
+                disk_avail_gib: Some(12.0),
+                load_1m: Some(0.1),
+                uptime_text: Some("2d 0h".into()),
+                services: vec!["nginx".into()],
+                last_seen: now,
+                error: None,
+            },
+        );
+
+        let mut heartbeats = HashMap::new();
+        heartbeats.insert(
+            "probe-live".into(),
+            ProbeHeartbeat {
+                node_id: "probe-live".into(),
+                hostname: "probe-live".into(),
+                cpu_cores: 1,
+                mem_used_mib: 150,
+                mem_total_mib: 512,
+                mem_avail_mib: 362,
+                disk_used_pct: 30,
+                disk_avail_gib: 8.5,
+                load_1m: 0.02,
+                uptime_secs: 7200,
+                services: vec!["sing-box".into()],
+                timestamp: now,
+            },
+        );
+
+        let (snaps, _) = collect_fleet(&cfg, &heartbeats, &cached_ssh, false).await;
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].id, "probe-live");
+        assert_eq!(snaps[0].source, NodeSource::Probe);
+        assert!(snaps[0].reachable);
+        assert_eq!(snaps[1].id, "ssh-cached");
+        assert_eq!(snaps[1].source, NodeSource::Ssh);
+        assert!(snaps[1].reachable);
+    }
 }

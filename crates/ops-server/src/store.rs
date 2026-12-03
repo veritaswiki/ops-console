@@ -1,14 +1,20 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use ops_core::model::{ProbeHeartbeat, TimeseriesPoint};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+
+const RETENTION_DAYS: i64 = 7;
 
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+fn format_utc_ts(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 impl Store {
@@ -25,6 +31,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS timeseries (
                  ts TEXT NOT NULL,
                  cpu_user_pct REAL NOT NULL,
@@ -46,30 +53,35 @@ impl Store {
         })
     }
 
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn insert_timeseries(&self, point: &TimeseriesPoint) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
+        let ts = format_utc_ts(point.timestamp);
+        let cutoff = format_utc_ts(point.timestamp - Duration::days(RETENTION_DAYS));
+
         conn.execute(
             "INSERT INTO timeseries (ts, cpu_user_pct, cpu_steal_pct, mem_used_pct, root_disk_pct, data_disk_pct)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                point.timestamp.to_rfc3339(),
+                ts,
                 point.cpu_user_pct,
                 point.cpu_steal_pct,
                 point.mem_used_pct,
-                point.root_disk_pct as i64,
-                point.data_disk_pct.map(|v| v as i64),
+                i64::from(point.root_disk_pct),
+                point.data_disk_pct.map(i64::from),
             ],
         )?;
-        // Keep last 7 days (~20k points at 30s interval)
-        conn.execute(
-            "DELETE FROM timeseries WHERE ts < datetime('now', '-7 days')",
-            [],
-        )?;
+        conn.execute("DELETE FROM timeseries WHERE ts < ?1", params![cutoff])?;
         Ok(())
     }
 
     pub fn recent_timeseries(&self, limit: usize) -> Result<Vec<TimeseriesPoint>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT ts, cpu_user_pct, cpu_steal_pct, mem_used_pct, root_disk_pct, data_disk_pct
              FROM timeseries ORDER BY ts DESC LIMIT ?1",
@@ -80,36 +92,37 @@ impl Store {
                 let ts = DateTime::parse_from_rfc3339(&ts_raw)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
+                let root_disk: i64 = r.get(4)?;
                 let data_disk: Option<i64> = r.get(5)?;
                 Ok(TimeseriesPoint {
                     timestamp: ts,
                     cpu_user_pct: r.get(1)?,
                     cpu_steal_pct: r.get(2)?,
                     mem_used_pct: r.get(3)?,
-                    root_disk_pct: r.get::<_, i64>(4)? as u8,
-                    data_disk_pct: data_disk.map(|v| v as u8),
+                    root_disk_pct: root_disk.clamp(0, 100) as u8,
+                    data_disk_pct: data_disk.map(|v| v.clamp(0, 100) as u8),
                 })
             })?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect::<Vec<_>>();
         rows.reverse();
         Ok(rows)
     }
 
     pub fn upsert_heartbeat(&self, hb: &ProbeHeartbeat) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let payload = serde_json::to_string(hb)?;
         conn.execute(
             "INSERT INTO probe_heartbeats (node_id, payload, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(node_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
-            params![hb.node_id, payload, hb.timestamp.to_rfc3339()],
+            params![hb.node_id, payload, format_utc_ts(hb.timestamp)],
         )?;
         Ok(())
     }
 
     pub fn load_heartbeats(&self) -> Result<HashMap<String, ProbeHeartbeat>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT node_id, payload FROM probe_heartbeats")?;
         let mut map = HashMap::new();
         let rows = stmt.query_map([], |r| {
@@ -129,27 +142,47 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store_dir() -> std::path::PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ops-console-store-test-{}-{seq}",
+            std::process::id()
+        ))
+    }
 
     #[test]
-    fn roundtrips_timeseries_and_heartbeats() {
-        let dir = std::env::temp_dir().join(format!("ops-console-test-{}", std::process::id()));
+    fn roundtrips_timeseries_heartbeats_and_prunes_points_older_than_7_days() {
+        let dir = temp_store_dir();
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir).unwrap();
 
-        store
-            .insert_timeseries(&TimeseriesPoint {
-                timestamp: Utc::now(),
-                cpu_user_pct: 12.5,
-                cpu_steal_pct: 0.4,
-                mem_used_pct: 25.0,
-                root_disk_pct: 56,
-                data_disk_pct: Some(53),
-            })
-            .unwrap();
+        let now = Utc::now();
+        let expired = now - Duration::days(7) - Duration::seconds(1);
+        let boundary = now - Duration::days(7);
+
+        for (ts, cpu) in [(expired, 99.0), (boundary, 21.5), (now, 12.5)] {
+            store
+                .insert_timeseries(&TimeseriesPoint {
+                    timestamp: ts,
+                    cpu_user_pct: cpu,
+                    cpu_steal_pct: 0.4,
+                    mem_used_pct: 25.0,
+                    root_disk_pct: 56,
+                    data_disk_pct: Some(53),
+                })
+                .unwrap();
+        }
+
         let pts = store.recent_timeseries(10).unwrap();
-        assert_eq!(pts.len(), 1);
-        assert_eq!(pts[0].root_disk_pct, 56);
-        assert_eq!(pts[0].data_disk_pct, Some(53));
+        assert_eq!(pts.len(), 2, "point strictly older than 7d must be pruned");
+        assert_eq!(pts[0].cpu_user_pct, 21.5);
+        assert_eq!(pts[1].cpu_user_pct, 12.5);
+        assert_eq!(pts[1].root_disk_pct, 56);
+        assert_eq!(pts[1].data_disk_pct, Some(53));
 
         let hb = ProbeHeartbeat {
             node_id: "edge-1".into(),
@@ -161,9 +194,9 @@ mod tests {
             disk_used_pct: 53,
             disk_avail_gib: 4.2,
             load_1m: 0.05,
-            uptime_secs: 86400,
+            uptime_secs: 86_400,
             services: vec!["sing-box".into()],
-            timestamp: Utc::now(),
+            timestamp: now,
         };
         store.upsert_heartbeat(&hb).unwrap();
         let loaded = store.load_heartbeats().unwrap();
