@@ -15,10 +15,11 @@ A **single-binary, SSOT-driven, read-only-first** personal infrastructure contro
 
 ## Architecture
 
-- `crates/ops-core`: Shared data models, YAML config & SSOT `inventory.yaml` loader, secret redaction.
-- `crates/ops-server` (`ops-console` binary): Axum HTTP API, embedded web UI (`rust-embed`), bundled SQLite timeseries store, concurrent read-only collectors (`host`, `services`, `network`, `keepalive`, `storage`, `fleet`, `logs`).
-- `crates/ops-probe` (`ops-probe` binary): Lightweight edge heartbeat agent with capped exponential backoff (`--interval-secs 30 --max-backoff-secs 600`).
-- `web/`: Minimal 5-view React + TypeScript + Vite UI (Fleet, Services & Exposure, Keepalive & Steal, Storage Governance, Logs & Snapshot).
+- `crates/ops-core`: Canonical SSOT — wire models & enums (`model`), YAML config + `inventory.yaml` validator (`config`), secret redaction (`redact`), Linux `/proc`/`df`/`systemctl` parsers (`telemetry`), and argv/SSH execution (`exec`).
+- `crates/ops-server` (`ops-console` binary): Axum HTTP API (`api`), embedded web UI (`rust-embed`), bundled WAL SQLite store (`store`), dual-cadence `SnapshotEngine` (`runtime`), pure alert evaluator (`alerts`), and concurrent read-only collectors.
+- `crates/ops-probe` (`ops-probe` binary): Single-threaded edge heartbeat agent with capped exponential backoff (`--interval-secs 30 --max-backoff-secs 600`, optional `--token-file`).
+- `web/`: Modular 5-view React + TypeScript + Vite UI (`FleetView`, `ServicesExposureView`, `KeepaliveView`, `StorageView`, `LogsSnapshotView`) locked 1-to-1 to `ops-core` wire contracts.
+- See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/adr/0001-canonical-rust-architecture.md`](docs/adr/0001-canonical-rust-architecture.md) for ownership and contract rules.
 
 ## Quick Start
 

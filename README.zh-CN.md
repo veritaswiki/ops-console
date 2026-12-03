@@ -16,10 +16,11 @@
 ## 快速开始
 
 ```bash
-# 1. 构建内嵌前端
-cd web && npm install && npm run build && cd ..
+# 1. 构建并测试内嵌前端
+npm --prefix web ci && npm --prefix web test && npm --prefix web run build
 
-# 2. 编译 Rust 工作区
+# 2. 校验并编译 Rust 工作区
+cargo test --workspace
 cargo build --release --workspace
 
 # 3. 准备本地配置（已加入 .gitignore）

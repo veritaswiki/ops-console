@@ -12,6 +12,10 @@ ExecStart=/usr/local/bin/ops-probe
 Restart=on-failure
 RestartSec=10
 MemoryMax=32M
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

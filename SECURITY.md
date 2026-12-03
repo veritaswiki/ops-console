@@ -4,9 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes |
-| `0.2.x` | Security fixes (upgrade to `0.3.x`) |
-| `< 0.2.0` | No (upgrade to `0.3.x`) |
+| `1.0.x` (Rust single-binary) | Yes |
+| `<= 0.4.x` (`v0.4.0-legacy` Node.js archive) | No (upgrade to `1.0.x`) |
 
 ---
 
@@ -14,50 +13,35 @@
 
 **Please do not open public GitHub issues for suspected security vulnerabilities.**
 
-Instead, use **GitHub Private Vulnerability Reporting** (*Security* tab -> *Advisories* -> *Report a vulnerability*) on this repository. Include:
+Use **GitHub Private Vulnerability Reporting** (*Security* -> *Advisories* -> *Report a vulnerability*) on this repository and include:
 
-1. A concise description of the vulnerability and affected component/route.
+1. Affected binary/crate (`ops-console`, `ops-probe`, `ops-core`, or `web/`) and route or config surface.
 2. Minimal reproduction steps or proof-of-concept request.
-3. Potential impact (authentication bypass, command execution, path traversal, CSRF, DoS, secret leak).
-4. Any suggested remediation or patch (optional).
+3. Security impact (authentication bypass, command/SSH option injection, secret leak, or DoS).
 
-We aim to acknowledge reports within **72 hours** and provide an initial triage assessment or remediation timeline within **7 days**.
+We aim to acknowledge reports within **72 hours** and provide an initial triage assessment within **7 days**.
 
 ---
 
 ## Threat Model
 
-Ops Console is a **privileged host & service control plane** intended for private loopback or private mesh (e.g., Tailscale / WireGuard) networks. It is **not** designed to be exposed directly to the public internet without an authenticating TLS reverse proxy and strong Web Key protection.
+Ops Console is a **read-only-first infrastructure observability control plane** designed for loopback (`127.0.0.1`) or private mesh networks (such as Tailscale Serve on a private tailnet). Do not expose `ops-console` directly to the public internet without upstream authentication and TLS termination.
 
-### Built-In Security Controls
+### Built-In Security Controls (v1.0.x)
 
-- **No Shell Execution**: Subprocesses execute strictly through `child_process.execFile` and `spawn(..., { shell: false })` with static argument arrays.
-- **Allowlist Enforcement**: Service controls, timer controls, journal queries, log file readers, and ops scripts operate strictly on items declared in configuration.
-- **Per-Service Action Allowlists**: `services[].allowedActions` narrows the valid systemd verbs for each unit; an unlisted action is rejected with HTTP `403`.
-- **Critical Action Confirmation**: When `security.requireCriticalConfirm` is enabled (default), `risk: "critical"` services require a server-side, single-use, 30-second `confirmToken` from `POST /api/actions/confirm-token`. Missing, expired, mismatched, or reused tokens return HTTP `409`; the token never proves intent across a different unit or action.
-- **Path Traversal Defense**: Allowlisted log files are canonicalized via `fs.realpath` and verified against containment boundaries before reading.
-- **Web Key Authentication**: When `--web-key` / `OPS_CONSOLE_WEB_KEY` (`>= 16` chars) is set, every route except `/api/ping` and sign-in requires either a signed `HttpOnly; SameSite=Lax` session cookie (derived via HMAC and verified with `crypto.timingSafeEqual`) or `Authorization: Bearer <key>`. Query-string `?k=<key>` tokens are exchanged via redirect so secrets do not linger in browser history. Prefer `OPS_CONSOLE_WEB_KEY_FILE` or systemd `LoadCredential` over environment variables or `--web-key`.
-- **Secret Indirection**: Configuration secrets accept `env://VAR` and `file:///path`; file references must be regular files with `0600` (or stricter) permissions. Literal secrets in configuration produce a startup warning.
-- **CSRF Protection**: All mutating `POST` routes verify `Origin` / `Referer` against the request host and `security.allowedOrigins`.
-- **Rate Limiting & Resource Caps**: Sliding-window per-IP rate limits protect both read (`rateLimitPerMinute`) and mutating (`mutatingRateLimitPerMinute`) routes; concurrent SSE log streams are capped by `maxSseStreams`; JSON request bodies are bounded to 64 KB.
-- **Security Headers**: Responses set `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on API responses.
-- **Unified Redaction**: Logs, exports, SSE frames, audit output, and command lines pass through `src/redact.mjs`, which removes private keys, bearer tokens, probe tokens, API keys, query-string secrets, auth headers, and long hex identifiers.
-- **Client IP Privacy**: `security.exposeClientIps` defaults to `false`; audit records and `/api/probes` expose salted masked client/probe IPs unless explicitly configured otherwise.
-- **Filesystem & Credential Hygiene**: Data directories are created `0700` and runtime files `0600`; systemd units set `UMask=0077`. Probe install hints use `--token-file -` heredoc stdin so one-time tokens never enter `argv` or `ps`.
-- **Read-Only Firewall Inspection**: `src/connectors/firewall.mjs` only runs `iptables-save -c`, `ip6tables-save -c`, `ss -Htlpn`, and `ss -Hulpn`. Ops Console never adds, deletes, or flushes firewall rules.
-- **Audit Logging**: Every mutating operation writes a structured JSONL entry (`actor`, `ip`, `requestId`, `target`, `action`, `durationMs`, `result`) to `<dataDir>/audit.jsonl`.
+- **Zero Shell Execution (Compiler-Enforced)**: Local subprocesses execute exclusively via `ops_core::exec::run_cmd` (`tokio::process::Command` with explicit argument slices, `Stdio::null()`, `kill_on_drop(true)`, and hard wall-clock timeouts). Direct `Command::new` calls outside `ops_core::exec` are denied by workspace Clippy `disallowed-methods`, and `unsafe_code` is forbidden workspace-wide.
+- **SSH Option-Injection Defense**: Remote SSH probes (`fleet` and `keepalive`) validate `<user>@<host>` targets via `ops_core::telemetry::validate_ssh_target` (rejecting leading `-` flags and shell metacharacters) and pass `--` before destination and remote command arguments via `ops_core::exec::run_ssh`.
+- **Read-Only First Defaults**: `security.read_only` defaults to `true` and `server.host` defaults to `127.0.0.1`. `ops-console` exposes zero service-mutation, firewall-mutation, or file-deletion endpoints.
+- **Constant-Time Bearer Authentication & Secret Files**: When `security.api_token` (`OPS_API_TOKEN` or `OPS_API_TOKEN_FILE`) is set, `/api/snapshot`, `/api/timeseries`, `/api/logs`, and `/api/keepalive/spin-probe` require `Authorization: Bearer <token>` verified in constant time. `POST /api/probe/heartbeat` accepts `security.probe_token` (`OPS_PROBE_TOKEN` or `OPS_PROBE_TOKEN_FILE`) with fallback to `api_token`.
+- **Allowlisted, Auto-Redacted Journald Logs**: `GET /api/logs` validates unit names (`ops_core::telemetry::is_valid_unit_name`), enforces membership in `logs.allowed_units ∪ local.system_units ∪ local.user_units`, clamps line count (`10..=500`), and scrubs PEM private keys, `Bearer`/`Basic` credentials, URL userinfo secrets, quoted/unquoted key-value secrets, and API/Tailscale tokens via `ops_core::redact::redact_text`.
+- **Resource & HTTP Hardening**: API request bodies are capped at `64 KiB`; `POST /api/keepalive/spin-probe` is serialized via an async mutex so concurrent calls cannot induce CPU contention; unmatched `/api/*` routes return `404` JSON; responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`.
+- **Private Data Permissions**: The SQLite directory (`data/`) is initialized `0700` and `ops-console.db` is initialized `0600`; systemd units enforce `NoNewPrivileges=true`, `ProtectSystem=strict`, `PrivateTmp=true`, and `UMask=0077`.
 
 ---
 
 ## Production Hardening Checklist
 
-1. **Bind Narrowly**: Keep the default `--host 127.0.0.1`, or use explicit multi-host binding (`--hosts 127.0.0.1,100.64.0.10`) for loopback + Tailnet access. Avoid `0.0.0.0`.
-2. **Enable Web Key Authentication**: Always set a random `>= 32`-character key whenever binding beyond `127.0.0.1`. Prefer `OPS_CONSOLE_WEB_KEY_FILE` pointing to a `0600` file or systemd `LoadCredential`; avoid `--web-key` because it exposes the secret in process listings. Do not store production keys in version-controlled files.
-3. **Prefer TLS Termination**: Put Ops Console behind Tailscale Serve (`tailscale serve --bg --https=8444 http://127.0.0.1:4320`) or an internal TLS reverse proxy so session cookies receive the `Secure` attribute.
-4. **Use Read-Only Mode for Dashboards**: Pass `--read-only` (or `OPS_CONSOLE_READ_ONLY=1`) on shared or purely observational instances.
-5. **Verify SSH Host Keys**: Keep `strictHostKeyChecking: "yes"` (default) for remote SSH nodes and pre-populate `~/.ssh/known_hosts` with dedicated least-privilege keys.
-6. **Restrict Configuration & Data Permissions**: Set `chmod 600` on `config.local.json`, `~/.config/ops-console/config.json`, and `~/.config/ops-console/env`, and `chmod 700` on the data directory containing `audit.jsonl`, `telemetry.sqlite`, and `metrics/`.
-7. **Render Least-Privilege Sudoers**: Run `./deploy/install.sh --render-sudoers [config] [--user <name>]`, review every command, validate with `visudo -c -f <file>`, then install as `root:root` with mode `0440`. Critical system services are excluded unless they declare explicit `allowedActions`.
-8. **Keep Critical Confirmation Enabled**: Leave `security.requireCriticalConfirm: true` and `security.exposeClientIps: false` unless you have a specific, reviewed operational need.
-9. **Keep Firewall Inspection Read-Only**: Grant only `iptables-save -c` / `ip6tables-save -c` read commands if you need packet counters. Ops Console does not require rule-mutation privileges and reports degraded posture when counters are unavailable.
-10. **Run as Non-Root**: Use the provided user systemd unit, the hardened system unit (`ProtectSystem=strict`, `PrivateTmp=true`, `UMask=0077`), or the non-root `ops` user in the official `Dockerfile`.
+1. **Bind Narrowly**: Keep `server.host: "127.0.0.1"` and expose over Tailnet via `tailscale serve` rather than `0.0.0.0`. Avoid Tailscale Funnel unless upstream authentication is enforced (`ops-console` flags `funnel_public` endpoints in Active Signals).
+2. **Use Secret Files Over Plaintext Config**: Pass tokens via `OPS_API_TOKEN_FILE` / `OPS_PROBE_TOKEN_FILE` (or `--token-file` on `ops-probe`) pointing to `0600` credential files so secrets do not sit in versioned configs or process argument vectors.
+3. **Separate Probe & Console Tokens**: Set a dedicated `OPS_PROBE_TOKEN` for edge `ops-probe` agents so an edge node credential cannot read `GET /api/snapshot` or `GET /api/logs` on the control plane.
+4. **Verify SSH Host Keys**: Keep dedicated least-privilege SSH keys for `fleet.ssh_key` and `keepalive.ssh_key` and pre-populate `known_hosts`.

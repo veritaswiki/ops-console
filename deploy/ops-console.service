@@ -10,6 +10,8 @@ Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
+PrivateTmp=true
+UMask=0077
 ReadWritePaths=/var/lib/ops-console
 
 [Install]
