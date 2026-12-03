@@ -1,13 +1,18 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::Parser;
+use ops_core::exec::{run_cmd, shutdown_signal};
 use ops_core::model::ProbeHeartbeat;
+use ops_core::telemetry::{
+    parse_df_output, parse_running_services, read_cpu_cores, read_hostname, read_loadavg,
+    read_meminfo, read_uptime_secs,
+};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::process::Command;
 use tracing::{info, warn};
 
 /// Lightweight, backoff-safe node telemetry probe for ops-console.
-/// Built for micro-RAM VPS nodes (e.g. 512 MiB RAM) with zero runtime dependencies.
+/// Built for micro-RAM VPS nodes (e.g. 512 MiB RAM) with a single-threaded async runtime.
 #[derive(Parser, Debug)]
 #[command(name = "ops-probe", version, about)]
 struct Args {
@@ -22,6 +27,10 @@ struct Args {
     /// Bearer token for probe ingestion
     #[arg(long, env = "OPS_PROBE_TOKEN")]
     token: Option<String>,
+
+    /// Path to file containing Bearer token (avoids exposing secret in argv/env)
+    #[arg(long, env = "OPS_PROBE_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
 
     /// Normal push interval in seconds
     #[arg(long, env = "OPS_INTERVAL_SECS", default_value_t = 30)]
@@ -45,11 +54,16 @@ pub struct BackoffState {
 
 impl BackoffState {
     pub fn new(base_secs: u64, max_secs: u64) -> Self {
+        let base = base_secs.max(5);
         Self {
-            base_secs: base_secs.max(5),
-            max_secs: max_secs.max(base_secs.max(5)),
+            base_secs: base,
+            max_secs: max_secs.max(base),
             consecutive_failures: 0,
         }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
     }
 
     pub fn on_success(&mut self) -> Duration {
@@ -57,39 +71,51 @@ impl BackoffState {
         Duration::from_secs(self.base_secs)
     }
 
-    /// Exponential backoff capped at max_secs to prevent reconnect storms
+    /// Exponential backoff capped at `max_secs` to prevent reconnect storms
     /// when the control plane is intentionally stopped.
     pub fn on_failure(&mut self) -> Duration {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let shift = (self.consecutive_failures - 1).min(10);
-        let delay = self.base_secs.saturating_mul(1u64 << shift).min(self.max_secs);
+        let delay = self
+            .base_secs
+            .saturating_mul(1u64 << shift)
+            .min(self.max_secs);
         Duration::from_secs(delay)
     }
 }
 
-async fn collect_heartbeat(node_id: &str) -> ProbeHeartbeat {
-    let hostname = std::fs::read_to_string("/etc/hostname")
+fn resolve_probe_token(inline: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
+    if let Some(tok) = inline
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| node_id.to_string());
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(tok));
+    }
+    let Some(path) = file else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read probe token file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    Ok((!trimmed.is_empty()).then_some(trimmed))
+}
 
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-
-    let (mem_total_mib, mem_avail_mib) = parse_meminfo();
-    let mem_used_mib = mem_total_mib.saturating_sub(mem_avail_mib);
-    let load_1m = parse_load_1m();
-    let uptime_secs = parse_uptime_secs();
-    let (disk_used_pct, disk_avail_gib) = collect_root_disk().await;
-    let services = collect_running_services().await;
+async fn collect_heartbeat(node_id: &str) -> ProbeHeartbeat {
+    let hostname = read_hostname(node_id);
+    let cpu_cores = read_cpu_cores();
+    let mem = read_meminfo();
+    let (load_1m, _, _) = read_loadavg();
+    let uptime_secs = read_uptime_secs();
+    let ((disk_used_pct, disk_avail_gib), services) =
+        tokio::join!(collect_root_disk(), collect_running_services());
 
     ProbeHeartbeat {
         node_id: node_id.to_string(),
         hostname,
         cpu_cores,
-        mem_used_mib,
-        mem_total_mib,
-        mem_avail_mib,
+        mem_used_mib: mem.mem_used_mib,
+        mem_total_mib: mem.mem_total_mib,
+        mem_avail_mib: mem.mem_available_mib,
         disk_used_pct,
         disk_avail_gib,
         load_1m,
@@ -99,87 +125,36 @@ async fn collect_heartbeat(node_id: &str) -> ProbeHeartbeat {
     }
 }
 
-fn parse_meminfo() -> (u64, u64) {
-    let raw = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    (total_kb / 1024, avail_kb / 1024)
-}
-
-fn parse_load_1m() -> f64 {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
-        .unwrap_or(0.0)
-}
-
-fn parse_uptime_secs() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .map(|f| f as u64)
-        .unwrap_or(0)
-}
-
 async fn collect_root_disk() -> (u8, f64) {
-    let out = Command::new("df").args(["-PB1", "/"]).output().await;
-    let Ok(out) = out else {
+    let Ok(out) = run_cmd("df", &["-PB1", "/"], None, 4).await else {
         return (0, 0.0);
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 {
-            let avail_b: f64 = cols[3].parse().unwrap_or(0.0);
-            let pct: u8 = cols[4].trim_end_matches('%').parse().unwrap_or(0);
-            return (pct, (avail_b / 1_073_741_824.0 * 10.0).round() / 10.0);
-        }
+    if out.status_code != 0 {
+        return (0, 0.0);
     }
-    (0, 0.0)
+    parse_df_output(&out.stdout)
+        .map(|d| (d.used_pct, d.avail_gib))
+        .unwrap_or((0, 0.0))
 }
 
 async fn collect_running_services() -> Vec<String> {
-    let out = Command::new("systemctl")
-        .args(["list-units", "--type=service", "--state=running", "--no-pager", "--no-legend"])
-        .output()
-        .await;
-    let Ok(out) = out else {
+    let args = [
+        "list-units",
+        "--type=service",
+        "--state=running",
+        "--no-pager",
+        "--no-legend",
+    ];
+    let Ok(out) = run_cmd("systemctl", &args, None, 4).await else {
         return vec![];
     };
-    let noise = [
-        "systemd-", "dbus", "ssh", "cron", "rsyslog", "getty", "serial-getty",
-        "user@", "polkit", "networkd", "resolved", "snapd", "unattended",
-        "irqbalance", "acpid", "atd", "cloud-", "chrony", "ntp", "ufw",
-        "fail2ban", "apparmor", "auditd", "multipathd", "qemu-guest",
-        "containerd", "docker", "tailscaled", "tat_agent", "qcloud", "barad",
-        "sgagent", "ydservice", "hostguard", "volc", "fwupd", "upower",
-    ];
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .map(|u| u.trim_end_matches(".service"))
-        .filter(|name| !noise.iter().any(|p| name.starts_with(p)))
-        .map(String::from)
-        .take(20)
-        .collect()
+    if out.status_code != 0 {
+        return vec![];
+    }
+    parse_running_services(&out.stdout)
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -188,11 +163,12 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let node_id = args.node_id.unwrap_or_else(|| {
-        std::fs::read_to_string("/etc/hostname")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "unknown-node".to_string())
-    });
+    let token = resolve_probe_token(args.token, args.token_file.as_deref())?;
+    let node_id = args
+        .node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| read_hostname("unknown-node"));
 
     let endpoint = format!("{}/api/probe/heartbeat", args.server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
@@ -200,30 +176,46 @@ async fn main() -> Result<()> {
         .build()?;
 
     let mut backoff = BackoffState::new(args.interval_secs, args.max_backoff_secs);
-    info!(node_id = %node_id, endpoint = %endpoint, interval = args.interval_secs, max_backoff = args.max_backoff_secs, "ops-probe started");
+    info!(
+        node_id = %node_id,
+        endpoint = %endpoint,
+        interval = args.interval_secs,
+        max_backoff = args.max_backoff_secs,
+        "ops-probe started"
+    );
 
     loop {
         let hb = collect_heartbeat(&node_id).await;
         let mut req = client.post(&endpoint).json(&hb);
-        if let Some(ref tok) = args.token {
+        if let Some(ref tok) = token {
             req = req.bearer_auth(tok);
         }
 
         let wait = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                if backoff.consecutive_failures > 0 {
+                if backoff.consecutive_failures() > 0 {
                     info!("reconnected to ops-console server");
                 }
                 backoff.on_success()
             }
             Ok(resp) => {
                 let d = backoff.on_failure();
-                warn!(status = %resp.status(), failures = backoff.consecutive_failures, next_retry_secs = d.as_secs(), "heartbeat rejected");
+                warn!(
+                    status = %resp.status(),
+                    failures = backoff.consecutive_failures(),
+                    next_retry_secs = d.as_secs(),
+                    "heartbeat rejected"
+                );
                 d
             }
             Err(err) => {
                 let d = backoff.on_failure();
-                warn!(error = %err, failures = backoff.consecutive_failures, next_retry_secs = d.as_secs(), "heartbeat failed, backing off");
+                warn!(
+                    error = %err.without_url(),
+                    failures = backoff.consecutive_failures(),
+                    next_retry_secs = d.as_secs(),
+                    "heartbeat failed, backing off"
+                );
                 d
             }
         };
@@ -233,7 +225,7 @@ async fn main() -> Result<()> {
         }
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 info!("ops-probe shutting down");
                 break;
             }
@@ -257,6 +249,14 @@ mod tests {
         assert_eq!(b.on_failure().as_secs(), 300);
         assert_eq!(b.on_failure().as_secs(), 300);
         assert_eq!(b.on_success().as_secs(), 30);
+        assert_eq!(b.consecutive_failures(), 0);
         assert_eq!(b.on_failure().as_secs(), 30);
+    }
+
+    #[test]
+    fn backoff_clamps_minimum_base_and_inverted_max() {
+        let mut b = BackoffState::new(1, 2);
+        assert_eq!(b.on_success().as_secs(), 5);
+        assert_eq!(b.on_failure().as_secs(), 5);
     }
 }

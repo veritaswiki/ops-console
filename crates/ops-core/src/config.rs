@@ -1,9 +1,11 @@
-use anyhow::{Context, Result};
+use crate::model::StorageTier;
+use crate::telemetry::{is_valid_unit_name, strip_service_suffix, validate_ssh_target};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpsConfig {
     pub server: ServerConfig,
@@ -81,7 +83,7 @@ pub struct StorageConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditPathRule {
-    pub tier: String, // "A" | "B" | "C"
+    pub tier: StorageTier,
     pub path: PathBuf,
     pub reason: String,
 }
@@ -131,20 +133,6 @@ pub struct LogsConfig {
     pub default_lines: usize,
 }
 
-impl Default for OpsConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            security: SecurityConfig::default(),
-            local: LocalConfig::default(),
-            keepalive: KeepaliveConfig::default(),
-            storage: StorageConfig::default(),
-            fleet: FleetConfig::default(),
-            logs: LogsConfig::default(),
-        }
-    }
-}
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -187,7 +175,7 @@ impl Default for KeepaliveConfig {
             ssh_target: None,
             ssh_port: 22,
             ssh_key: None,
-            remote_service: "ctyun-dashboard".to_string(),
+            remote_service: "cloud-keepalive".to_string(),
             steal_warn_pct: 35.0,
         }
     }
@@ -240,13 +228,42 @@ struct SsotHostEntry {
     tailscale_ip: Option<String>,
     #[serde(default = "default_ssh_port")]
     ssh_port: u16,
+    #[serde(default = "default_ssh_user")]
+    ssh_user: String,
     #[serde(default = "default_role")]
     role: String,
     #[serde(default = "default_true")]
     managed: bool,
 }
 
+fn trim_non_empty(opt: &mut Option<String>) {
+    *opt = opt
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+}
+
+fn read_secret_file(env_key: &str) -> Result<Option<String>> {
+    let Ok(path) = std::env::var(env_key) else {
+        return Ok(None);
+    };
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(trimmed_path)
+        .with_context(|| format!("failed to read secret file from {env_key}={trimmed_path}"))?;
+    let secret = content.trim().to_string();
+    Ok((!secret.is_empty()).then_some(secret))
+}
+
 impl OpsConfig {
+    pub fn from_yaml_str(raw: &str) -> Result<Self> {
+        let mut cfg: Self = serde_yaml::from_str(raw).context("failed to parse YAML config")?;
+        cfg.normalize_and_validate()?;
+        Ok(cfg)
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = match path {
             Some(p) => {
@@ -258,41 +275,148 @@ impl OpsConfig {
             None => OpsConfig::default(),
         };
 
+        if let Some(secret) = read_secret_file("OPS_API_TOKEN_FILE")? {
+            cfg.security.api_token = Some(secret);
+        }
         if let Ok(token) = std::env::var("OPS_API_TOKEN")
-            && !token.is_empty()
+            && !token.trim().is_empty()
         {
-            cfg.security.api_token = Some(token);
+            cfg.security.api_token = Some(token.trim().to_string());
+        }
+
+        if let Some(secret) = read_secret_file("OPS_PROBE_TOKEN_FILE")? {
+            cfg.security.probe_token = Some(secret);
         }
         if let Ok(token) = std::env::var("OPS_PROBE_TOKEN")
-            && !token.is_empty()
+            && !token.trim().is_empty()
         {
-            cfg.security.probe_token = Some(token);
+            cfg.security.probe_token = Some(token.trim().to_string());
         }
+
         if let Ok(ro) = std::env::var("OPS_READ_ONLY") {
             cfg.security.read_only = ro != "0" && !ro.eq_ignore_ascii_case("false");
         }
 
-        if let Some(inv_path) = cfg.fleet.inventory_path.clone()
-            && inv_path.exists()
-        {
-            let loaded = load_ssot_inventory(&inv_path)?;
-            for node in loaded {
-                if !cfg.fleet.nodes.iter().any(|existing| existing.id == node.id) {
-                    cfg.fleet.nodes.push(node);
+        if let Some(inv_path) = cfg.fleet.inventory_path.clone() {
+            let resolved = if inv_path.exists() {
+                Some(inv_path)
+            } else if !inv_path.is_absolute() {
+                path.and_then(Path::parent)
+                    .map(|dir| dir.join(&inv_path))
+                    .filter(|candidate| candidate.exists())
+            } else {
+                None
+            };
+
+            if let Some(existing_inv) = resolved {
+                let loaded = load_ssot_inventory(&existing_inv)?;
+                for node in loaded {
+                    if !cfg
+                        .fleet
+                        .nodes
+                        .iter()
+                        .any(|existing| existing.id == node.id)
+                    {
+                        cfg.fleet.nodes.push(node);
+                    }
                 }
             }
         }
 
+        cfg.normalize_and_validate()?;
         Ok(cfg)
+    }
+
+    pub fn normalize_and_validate(&mut self) -> Result<()> {
+        trim_non_empty(&mut self.security.api_token);
+        trim_non_empty(&mut self.security.probe_token);
+        trim_non_empty(&mut self.local.mihomo_controller);
+        trim_non_empty(&mut self.local.mihomo_proxy);
+        trim_non_empty(&mut self.keepalive.ssh_target);
+
+        self.server.host = self.server.host.trim().to_string();
+        if self.server.host.is_empty() {
+            bail!("server.host must not be empty");
+        }
+
+        self.server.sample_interval_secs = self.server.sample_interval_secs.max(10);
+        self.server.fleet_poll_interval_secs = self.server.fleet_poll_interval_secs.max(10);
+        self.fleet.ssh_timeout_secs = self.fleet.ssh_timeout_secs.clamp(2, 30);
+        self.logs.default_lines = self.logs.default_lines.clamp(10, 500);
+
+        if self.storage.critical_pct > 100 || self.storage.warn_pct > self.storage.critical_pct {
+            bail!(
+                "invalid storage thresholds: warn_pct ({}) must be <= critical_pct ({}) <= 100",
+                self.storage.warn_pct,
+                self.storage.critical_pct
+            );
+        }
+
+        for unit in self
+            .local
+            .system_units
+            .iter()
+            .chain(self.local.user_units.iter())
+            .chain(self.logs.allowed_units.iter())
+        {
+            if !is_valid_unit_name(unit) {
+                bail!("invalid systemd unit name in config: '{unit}'");
+            }
+        }
+
+        if self.keepalive.enabled {
+            if !is_valid_unit_name(&self.keepalive.remote_service) {
+                bail!(
+                    "invalid keepalive.remote_service: '{}'",
+                    self.keepalive.remote_service
+                );
+            }
+            if let Some(ref target) = self.keepalive.ssh_target {
+                validate_ssh_target(target)
+                    .with_context(|| "invalid keepalive.ssh_target in config")?;
+            }
+        }
+
+        for node in &self.fleet.nodes {
+            if node.id.trim().is_empty() {
+                bail!("fleet node id must not be empty");
+            }
+            if node.managed {
+                let host = node.tailscale_ip.as_deref().unwrap_or(&node.ip);
+                let ssh_dest = format!("{}@{}", node.ssh_user, host);
+                validate_ssh_target(&ssh_dest).with_context(|| {
+                    format!("invalid SSH destination for fleet node '{}'", node.id)
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Canonical allowlist check for `GET /api/logs`.
+    pub fn is_unit_allowed(&self, unit: &str) -> bool {
+        if !is_valid_unit_name(unit) {
+            return false;
+        }
+        let clean = strip_service_suffix(unit);
+        self.logs
+            .allowed_units
+            .iter()
+            .chain(self.local.system_units.iter())
+            .chain(self.local.user_units.iter())
+            .any(|u| strip_service_suffix(u) == clean)
     }
 }
 
 pub fn load_ssot_inventory(path: &Path) -> Result<Vec<FleetNodeConfig>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read SSOT inventory {}", path.display()))?;
-    let inv: SsotInventoryFile = serde_yaml::from_str(&raw)
-        .with_context(|| format!("failed to parse SSOT inventory {}", path.display()))?;
+    parse_ssot_inventory_str(&raw)
+        .with_context(|| format!("failed to parse SSOT inventory {}", path.display()))
+}
 
+pub fn parse_ssot_inventory_str(raw: &str) -> Result<Vec<FleetNodeConfig>> {
+    let inv: SsotInventoryFile = serde_yaml::from_str(raw)?;
     Ok(inv
         .hosts
         .into_iter()
@@ -302,7 +426,7 @@ pub fn load_ssot_inventory(path: &Path) -> Result<Vec<FleetNodeConfig>> {
             ip: h.ip,
             tailscale_ip: h.tailscale_ip,
             ssh_port: h.ssh_port,
-            ssh_user: "root".to_string(),
+            ssh_user: h.ssh_user,
             role: h.role,
             managed: h.managed,
         })
@@ -319,10 +443,11 @@ mod tests {
         assert!(cfg.security.read_only);
         assert_eq!(cfg.server.host, "127.0.0.1");
         assert_eq!(cfg.server.port, 4320);
+        assert_eq!(cfg.keepalive.remote_service, "cloud-keepalive");
     }
 
     #[test]
-    fn parses_ssot_inventory_yaml() {
+    fn parses_ssot_inventory_yaml_and_honors_ssh_user() {
         let yaml = r#"
 hosts:
   edge-1:
@@ -330,13 +455,58 @@ hosts:
     ip: 198.51.100.10
     tailscale_ip: 100.64.0.10
     ssh_port: 2222
+    ssh_user: ops
     role: relay
     managed: true
+  edge-2:
+    ip: 198.51.100.11
 "#;
-        let inv: SsotInventoryFile = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(inv.hosts.len(), 1);
-        let h = &inv.hosts["edge-1"];
-        assert_eq!(h.ip, "198.51.100.10");
-        assert_eq!(h.ssh_port, 2222);
+        let nodes = parse_ssot_inventory_str(yaml).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, "edge-1");
+        assert_eq!(nodes[0].ip, "198.51.100.10");
+        assert_eq!(nodes[0].ssh_port, 2222);
+        assert_eq!(nodes[0].ssh_user, "ops");
+        assert_eq!(nodes[1].display_name, "edge-2");
+        assert_eq!(nodes[1].ssh_user, "root");
+    }
+
+    #[test]
+    fn example_yaml_parses_and_validates_cleanly() {
+        let raw = include_str!("../../../ops-console.example.yaml");
+        let cfg = OpsConfig::from_yaml_str(raw).unwrap();
+        assert!(cfg.security.read_only);
+        assert_eq!(cfg.server.host, "127.0.0.1");
+        assert_eq!(cfg.storage.audit_paths.len(), 3);
+        assert_eq!(cfg.storage.audit_paths[0].tier, StorageTier::A);
+        assert!(cfg.is_unit_allowed("tailscaled"));
+        assert!(cfg.is_unit_allowed("tailscaled.service"));
+        assert!(cfg.is_unit_allowed("postgresql@16-main"));
+        assert!(!cfg.is_unit_allowed("unlisted-service"));
+        assert!(!cfg.is_unit_allowed("-f"));
+    }
+
+    #[test]
+    fn rejects_invalid_thresholds_units_and_ssh_targets() {
+        let bad_thresholds = r#"
+storage:
+  warn_pct: 95
+  critical_pct: 85
+"#;
+        assert!(OpsConfig::from_yaml_str(bad_thresholds).is_err());
+
+        let bad_unit = r#"
+logs:
+  allowed_units:
+    - "--system"
+"#;
+        assert!(OpsConfig::from_yaml_str(bad_unit).is_err());
+
+        let bad_ssh = r#"
+keepalive:
+  enabled: true
+  ssh_target: "-oProxyCommand=id"
+"#;
+        assert!(OpsConfig::from_yaml_str(bad_ssh).is_err());
     }
 }

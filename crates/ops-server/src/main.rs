@@ -1,6 +1,5 @@
 mod api;
 mod collectors;
-mod exec;
 mod store;
 
 use anyhow::Result;
@@ -8,13 +7,17 @@ use api::{AppState, build_router};
 use chrono::Utc;
 use clap::Parser;
 use collectors::fleet::collect_fleet;
-use collectors::host::{CpuSample, collect_host_metrics};
+use collectors::host::collect_host_metrics;
 use collectors::keepalive::collect_keepalive;
 use collectors::network::collect_network_exposure;
 use collectors::services::collect_services;
 use collectors::storage::collect_storage;
 use ops_core::config::OpsConfig;
-use ops_core::model::{AlertItem, OpsSnapshot, Severity, TimeseriesPoint};
+use ops_core::model::{
+    AlertCategory, AlertItem, ExposureKind, NodeSource, OpsSnapshot, Severity, TimeseriesPoint,
+};
+use ops_core::telemetry::{CpuSample, read_proc_stat_cpu};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,12 +58,13 @@ async fn build_snapshot(
     let last_spin = state.last_spin.read().await.clone();
     let hbs = state.heartbeats.read().await.clone();
 
-    let (services, network, keepalive, storage, fleet) = tokio::join!(
+    let empty_ssh_cache = HashMap::new();
+    let (services, network, keepalive, storage, (fleet, _)) = tokio::join!(
         collect_services(&state.config.local, client),
         collect_network_exposure(&state.config.local, client),
         collect_keepalive(&state.config.keepalive, host.cpu_steal_pct, last_spin),
         collect_storage(&state.config.storage),
-        collect_fleet(&state.config.fleet, &hbs),
+        collect_fleet(&state.config.fleet, &hbs, &empty_ssh_cache, true),
     );
 
     let alerts = evaluate_alerts(
@@ -109,7 +113,7 @@ fn evaluate_alerts(
     for u in &services.failed_system_units {
         alerts.push(AlertItem {
             id: format!("failed-sys-{u}"),
-            category: "services".into(),
+            category: AlertCategory::Services,
             severity: Severity::Critical,
             title: format!("Failed system unit: {u}"),
             detail: "Systemd unit is in failed state".into(),
@@ -119,7 +123,7 @@ fn evaluate_alerts(
     for u in &services.failed_user_units {
         alerts.push(AlertItem {
             id: format!("failed-usr-{u}"),
-            category: "services".into(),
+            category: AlertCategory::Services,
             severity: Severity::Critical,
             title: format!("Failed user unit: {u}"),
             detail: "Systemd user unit is in failed state".into(),
@@ -130,10 +134,10 @@ fn evaluate_alerts(
         if !svc.active {
             alerts.push(AlertItem {
                 id: format!("svc-down-{}", svc.name),
-                category: "services".into(),
+                category: AlertCategory::Services,
                 severity: Severity::Critical,
                 title: format!("Service unhealthy: {}", svc.name),
-                detail: format!("{} ({})", svc.state, svc.scope),
+                detail: format!("{} ({})", svc.state, svc.scope.as_str()),
                 timestamp: now,
             });
         }
@@ -142,8 +146,8 @@ fn evaluate_alerts(
         if m.severity != Severity::Ok {
             alerts.push(AlertItem {
                 id: format!("disk-{}", m.mount),
-                category: "storage".into(),
-                severity: m.severity.clone(),
+                category: AlertCategory::Storage,
+                severity: m.severity,
                 title: format!("Disk pressure on {}: {}%", m.mount, m.used_pct),
                 detail: format!("{:.1} GiB available of {:.1} GiB", m.avail_gib, m.total_gib),
                 timestamp: now,
@@ -155,7 +159,7 @@ fn evaluate_alerts(
     {
         alerts.push(AlertItem {
             id: "backup-stale".into(),
-            category: "storage".into(),
+            category: AlertCategory::Storage,
             severity: Severity::Warn,
             title: format!("Backup stale: {age:.1}h old"),
             detail: format!("Exceeds threshold {:.1}h", cfg.storage.backup_max_age_hours),
@@ -165,7 +169,7 @@ fn evaluate_alerts(
     if keepalive.enabled && !keepalive.remote_active {
         alerts.push(AlertItem {
             id: "keepalive-down".into(),
-            category: "keepalive".into(),
+            category: AlertCategory::Keepalive,
             severity: Severity::Critical,
             title: "Remote keepalive / steal-guard inactive".into(),
             detail: keepalive.status_text.clone(),
@@ -175,18 +179,21 @@ fn evaluate_alerts(
     if keepalive.throttled_suspected {
         alerts.push(AlertItem {
             id: "cpu-throttle".into(),
-            category: "keepalive".into(),
+            category: AlertCategory::Keepalive,
             severity: Severity::Critical,
-            title: format!("CPU throttling suspected (steal {:.1}%)", keepalive.local_steal_pct),
+            title: format!(
+                "CPU throttling suspected (steal {:.1}%)",
+                keepalive.local_steal_pct
+            ),
             detail: "Check remote keepalive / steal-guard immediately".into(),
             timestamp: now,
         });
     }
     for exp in &network.exposures {
-        if exp.exposure == "funnel_public" {
+        if exp.exposure == ExposureKind::FunnelPublic {
             alerts.push(AlertItem {
                 id: format!("funnel-{}", exp.port),
-                category: "network".into(),
+                category: AlertCategory::Network,
                 severity: Severity::Ok,
                 title: format!("Public Tailscale Funnel on :{}", exp.port),
                 detail: format!("Proxies to {} — verify upstream auth", exp.target),
@@ -195,10 +202,10 @@ fn evaluate_alerts(
         }
     }
     for node in fleet {
-        if !node.reachable && node.source != "inventory" {
+        if !node.reachable && node.source != NodeSource::Inventory {
             alerts.push(AlertItem {
                 id: format!("fleet-down-{}", node.id),
-                category: "fleet".into(),
+                category: AlertCategory::Fleet,
                 severity: Severity::Warn,
                 title: format!("Fleet node unreachable: {}", node.id),
                 detail: node.error.clone().unwrap_or_else(|| "unreachable".into()),
@@ -243,7 +250,7 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(5))
         .build()?;
 
-    let mut prev_cpu = collectors::host::read_proc_stat_cpu("cpu");
+    let mut prev_cpu = read_proc_stat_cpu("cpu");
     tokio::time::sleep(Duration::from_millis(250)).await;
     let first_snap = build_snapshot(&state, &client, &mut prev_cpu).await;
 

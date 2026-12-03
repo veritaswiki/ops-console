@@ -1,6 +1,6 @@
-use crate::exec::run_cmd;
 use ops_core::config::LocalConfig;
-use ops_core::model::{ExposureEntry, NetworkExposureReport, TailscalePeer};
+use ops_core::exec::run_cmd;
+use ops_core::model::{ExposureEntry, ExposureKind, NetworkExposureReport, TailscalePeer};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -15,64 +15,21 @@ pub async fn collect_network_exposure(
         probe_mihomo(cfg, client),
     );
 
-    let mut tailscale_online = false;
-    let mut tailscale_self_ip = None;
-    let mut peers = Vec::new();
+    let (tailscale_online, tailscale_self_ip, peers) = match ts_status {
+        Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
+            .ok()
+            .map(|v| parse_tailscale_status(&v))
+            .unwrap_or((false, None, Vec::new())),
+        _ => (false, None, Vec::new()),
+    };
 
-    if let Ok(out) = ts_status
-        && out.status_code == 0
-        && let Ok(v) = serde_json::from_str::<Value>(&out.stdout)
-    {
-        tailscale_online = v.get("BackendState").and_then(|s| s.as_str()) == Some("Running");
-        tailscale_self_ip = v
-            .pointer("/Self/TailscaleIPs/0")
-            .and_then(|s| s.as_str())
-            .map(String::from);
-
-        if let Some(peer_map) = v.get("Peer").and_then(|p| p.as_object()) {
-            for (_k, p) in peer_map {
-                let hostname = p
-                    .get("HostName")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let ip = p
-                    .pointer("/TailscaleIPs/0")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let os = p
-                    .get("OS")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let online = p.get("Online").and_then(|b| b.as_bool()).unwrap_or(false);
-                let active = p.get("Active").and_then(|b| b.as_bool()).unwrap_or(false);
-                let relay = p
-                    .get("Relay")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                peers.push(TailscalePeer {
-                    hostname,
-                    tailscale_ip: ip,
-                    os,
-                    online,
-                    active,
-                    relay,
-                });
-            }
-            peers.sort_by(|a, b| b.online.cmp(&a.online).then(a.hostname.cmp(&b.hostname)));
-        }
-    }
-
-    let mut exposures = Vec::new();
-    if let Ok(out) = ts_serve
-        && out.status_code == 0
-        && let Ok(v) = serde_json::from_str::<Value>(&out.stdout)
-    {
-        exposures = parse_tailscale_serve_exposures(&v);
-    }
+    let exposures = match ts_serve {
+        Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
+            .ok()
+            .map(|v| parse_tailscale_serve_exposures(&v))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
 
     NetworkExposureReport {
         tailscale_online,
@@ -84,12 +41,53 @@ pub async fn collect_network_exposure(
     }
 }
 
+pub fn parse_tailscale_status(v: &Value) -> (bool, Option<String>, Vec<TailscalePeer>) {
+    let online = v.get("BackendState").and_then(Value::as_str) == Some("Running");
+    let self_ip = v
+        .pointer("/Self/TailscaleIPs/0")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    let mut peers = Vec::new();
+    if let Some(peer_map) = v.get("Peer").and_then(Value::as_object) {
+        for p in peer_map.values() {
+            peers.push(TailscalePeer {
+                hostname: p
+                    .get("HostName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                tailscale_ip: p
+                    .pointer("/TailscaleIPs/0")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                os: p
+                    .get("OS")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                online: p.get("Online").and_then(Value::as_bool).unwrap_or(false),
+                active: p.get("Active").and_then(Value::as_bool).unwrap_or(false),
+                relay: p
+                    .get("Relay")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        peers.sort_by(|a, b| b.online.cmp(&a.online).then(a.hostname.cmp(&b.hostname)));
+    }
+
+    (online, self_ip, peers)
+}
+
 /// Parses `tailscale serve status --json` and explicitly distinguishes
-/// `funnel_public` (AllowFunnel=true) from `tailnet_only` so exposure boundaries
+/// `funnel_public` (`AllowFunnel=true`) from `tailnet_only` so exposure boundaries
 /// never drift from live reality.
 pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<ExposureEntry> {
     let mut funnel_hosts = HashSet::new();
-    if let Some(af) = v.get("AllowFunnel").and_then(|a| a.as_object()) {
+    if let Some(af) = v.get("AllowFunnel").and_then(Value::as_object) {
         for (host_port, enabled) in af {
             if enabled.as_bool() == Some(true) {
                 funnel_hosts.insert(host_port.clone());
@@ -98,7 +96,7 @@ pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<ExposureEntry> {
     }
 
     let mut entries = Vec::new();
-    if let Some(web) = v.get("Web").and_then(|w| w.as_object()) {
+    if let Some(web) = v.get("Web").and_then(Value::as_object) {
         for (host_port, cfg) in web {
             let port = host_port
                 .rsplit(':')
@@ -108,19 +106,19 @@ pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<ExposureEntry> {
             let is_funnel = funnel_hosts.contains(host_port);
             let target = cfg
                 .get("Handlers")
-                .and_then(|h| h.as_object())
+                .and_then(Value::as_object)
                 .and_then(|h| h.values().next())
                 .and_then(|h| h.get("Proxy"))
-                .and_then(|p| p.as_str())
+                .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
 
             entries.push(ExposureEntry {
                 port,
                 exposure: if is_funnel {
-                    "funnel_public".to_string()
+                    ExposureKind::FunnelPublic
                 } else {
-                    "tailnet_only".to_string()
+                    ExposureKind::TailnetOnly
                 },
                 target,
                 protocol: "https".to_string(),
@@ -145,13 +143,14 @@ async fn probe_mihomo(cfg: &LocalConfig, client: &reqwest::Client) -> Option<(St
         .send()
         .await
         .ok()?;
+    let ok = resp.status().is_success();
     let v: Value = resp.json().await.ok()?;
     let ver = v
         .get("version")
-        .and_then(|s| s.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
-    Some((ver, true))
+    Some((ver, ok))
 }
 
 #[cfg(test)]
@@ -176,8 +175,27 @@ mod tests {
         let entries = parse_tailscale_serve_exposures(&sample);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].port, 443);
-        assert_eq!(entries[0].exposure, "tailnet_only");
+        assert_eq!(entries[0].exposure, ExposureKind::TailnetOnly);
         assert_eq!(entries[1].port, 10000);
-        assert_eq!(entries[1].exposure, "funnel_public");
+        assert_eq!(entries[1].exposure, ExposureKind::FunnelPublic);
+    }
+
+    #[test]
+    fn parses_tailscale_status_and_sorts_online_peers_first() {
+        let sample = serde_json::json!({
+            "BackendState": "Running",
+            "Self": { "TailscaleIPs": ["100.64.0.1"] },
+            "Peer": {
+                "k1": { "HostName": "zeta", "TailscaleIPs": ["100.64.0.9"], "OS": "linux", "Online": false, "Active": false, "Relay": "tok" },
+                "k2": { "HostName": "alpha", "TailscaleIPs": ["100.64.0.2"], "OS": "linux", "Online": true, "Active": true, "Relay": "" }
+            }
+        });
+        let (online, self_ip, peers) = parse_tailscale_status(&sample);
+        assert!(online);
+        assert_eq!(self_ip.as_deref(), Some("100.64.0.1"));
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].hostname, "alpha");
+        assert!(peers[0].online);
+        assert_eq!(peers[1].hostname, "zeta");
     }
 }

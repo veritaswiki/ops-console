@@ -7,9 +7,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ops_core::config::OpsConfig;
-use ops_core::model::{OpsSnapshot, ProbeHeartbeat, SpinProbeResult};
+use ops_core::model::{
+    HealthResponse, LogScope, LogsResponse, OpsSnapshot, ProbeHeartbeat, SpinProbeResult,
+};
 use rust_embed::Embed;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -51,17 +53,10 @@ fn check_bearer(expected: Option<&str>, headers: &HeaderMap) -> bool {
     auth.strip_prefix("Bearer ") == Some(secret)
 }
 
-#[derive(Serialize)]
-struct HealthResponse {
-    ok: bool,
-    version: &'static str,
-    read_only: bool,
-}
-
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         ok: true,
-        version: env!("CARGO_PKG_VERSION"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         read_only: state.config.security.read_only,
     })
 }
@@ -107,23 +102,9 @@ async fn get_timeseries(
 #[derive(Deserialize)]
 struct LogsQuery {
     unit: String,
-    #[serde(default = "default_scope")]
-    scope: String,
-    #[serde(default = "default_lines")]
-    lines: usize,
-}
-fn default_scope() -> String {
-    "system".to_string()
-}
-fn default_lines() -> usize {
-    100
-}
-
-#[derive(Serialize)]
-struct LogsResponse {
-    unit: String,
-    scope: String,
-    lines: Vec<String>,
+    #[serde(default)]
+    scope: LogScope,
+    lines: Option<usize>,
 }
 
 async fn get_logs(
@@ -134,7 +115,8 @@ async fn get_logs(
     if !check_bearer(state.config.security.api_token.as_deref(), &headers) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
-    let lines = fetch_unit_logs(&state.config, &q.unit, &q.scope, q.lines)
+    let line_limit = q.lines.unwrap_or(state.config.logs.default_lines);
+    let lines = fetch_unit_logs(&state.config, &q.unit, q.scope, line_limit)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(LogsResponse {
@@ -149,12 +131,11 @@ async fn ingest_heartbeat(
     headers: HeaderMap,
     Json(hb): Json<ProbeHeartbeat>,
 ) -> Result<StatusCode, StatusCode> {
-    let expected = state
+    let expected = state.config.security.probe_token.as_deref().or(state
         .config
         .security
-        .probe_token
-        .as_deref()
-        .or(state.config.security.api_token.as_deref());
+        .api_token
+        .as_deref());
     if !check_bearer(expected, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -179,7 +160,7 @@ async fn trigger_spin_probe(
     if !check_bearer(state.config.security.api_token.as_deref(), &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let result = run_spin_probe(0).await;
+    let result = run_spin_probe(0, state.config.keepalive.steal_warn_pct).await;
     *state.last_spin.write().await = Some(result.clone());
     Ok(Json(result))
 }

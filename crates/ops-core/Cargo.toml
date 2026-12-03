@@ -4,9 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["config", "redact", "exec"]
+config = ["dep:serde_yaml"]
+redact = ["dep:regex"]
+exec = ["dep:tokio"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-regex.workspace = true
+regex = { workspace = true, optional = true }
 serde.workspace = true
-serde_yaml.workspace = true
+serde_yaml = { workspace = true, optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["macros", "process", "signal", "time"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "process", "rt", "signal", "time"] }
