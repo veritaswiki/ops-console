@@ -1,5 +1,26 @@
 export type Severity = "ok" | "warn" | "critical" | "unknown";
 
+export type ServiceScope = "system" | "user" | "http";
+
+export type LogScope = "system" | "user";
+
+export type ExposureKind =
+  | "funnel_public"
+  | "tailnet_only"
+  | "loopback"
+  | "all_interfaces";
+
+export type StorageTier = "A" | "B" | "C";
+
+export type NodeSource = "probe" | "ssh" | "inventory";
+
+export type AlertCategory =
+  | "fleet"
+  | "services"
+  | "network"
+  | "keepalive"
+  | "storage";
+
 export interface HostMetrics {
   hostname: string;
   uptime_secs: number;
@@ -30,7 +51,7 @@ export interface SpinProbeResult {
 
 export interface ServiceStatus {
   name: string;
-  scope: string;
+  scope: ServiceScope;
   active: boolean;
   state: string;
   memory_mib: number | null;
@@ -39,9 +60,15 @@ export interface ServiceStatus {
   latency_ms: number | null;
 }
 
+export interface ServicesReport {
+  failed_system_units: string[];
+  failed_user_units: string[];
+  services: ServiceStatus[];
+}
+
 export interface ExposureEntry {
   port: number;
-  exposure: "funnel_public" | "tailnet_only" | "loopback" | "all_interfaces";
+  exposure: ExposureKind;
   target: string;
   protocol: string;
   note: string;
@@ -56,6 +83,27 @@ export interface TailscalePeer {
   relay: string;
 }
 
+export interface NetworkExposureReport {
+  tailscale_online: boolean;
+  tailscale_self_ip: string | null;
+  peers: TailscalePeer[];
+  exposures: ExposureEntry[];
+  mihomo_version: string | null;
+  mihomo_proxy_ok: boolean | null;
+}
+
+export interface KeepaliveReport {
+  enabled: boolean;
+  remote_host: string | null;
+  remote_service: string | null;
+  remote_active: boolean;
+  status_text: string;
+  recent_triggers: number;
+  local_steal_pct: number;
+  throttled_suspected: boolean;
+  last_spin_probe: SpinProbeResult | null;
+}
+
 export interface MountUsage {
   mount: string;
   filesystem: string;
@@ -67,11 +115,26 @@ export interface MountUsage {
 }
 
 export interface StorageCandidate {
-  tier: string;
+  tier: StorageTier;
   path: string;
   size_mib: number;
   reason: string;
   protected: boolean;
+}
+
+export interface DockerDiskSummary {
+  running_containers: number;
+  total_containers: number;
+  images_size: string;
+  volumes_size: string;
+  reclaimable_hint: string;
+}
+
+export interface StorageReport {
+  mounts: MountUsage[];
+  docker: DockerDiskSummary | null;
+  candidates: StorageCandidate[];
+  backup_freshness_hours: number | null;
 }
 
 export interface FleetNodeSnapshot {
@@ -80,7 +143,7 @@ export interface FleetNodeSnapshot {
   role: string;
   ip: string;
   tailscale_ip: string | null;
-  source: string;
+  source: NodeSource;
   reachable: boolean;
   cpu_cores: number | null;
   mem_used_mib: number | null;
@@ -95,13 +158,49 @@ export interface FleetNodeSnapshot {
   error: string | null;
 }
 
+export interface ProbeHeartbeat {
+  node_id: string;
+  hostname: string;
+  cpu_cores: number;
+  mem_used_mib: number;
+  mem_total_mib: number;
+  mem_avail_mib: number;
+  disk_used_pct: number;
+  disk_avail_gib: number;
+  load_1m: number;
+  uptime_secs: number;
+  services: string[];
+  timestamp: string;
+}
+
 export interface AlertItem {
   id: string;
-  category: string;
+  category: AlertCategory;
   severity: Severity;
   title: string;
   detail: string;
   timestamp: string;
+}
+
+export interface TimeseriesPoint {
+  timestamp: string;
+  cpu_user_pct: number;
+  cpu_steal_pct: number;
+  mem_used_pct: number;
+  root_disk_pct: number;
+  data_disk_pct: number | null;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  version: string;
+  read_only: boolean;
+}
+
+export interface LogsResponse {
+  unit: string;
+  scope: LogScope;
+  lines: string[];
 }
 
 export interface OpsSnapshot {
@@ -110,42 +209,10 @@ export interface OpsSnapshot {
   generated_at: string;
   overall: Severity;
   host: HostMetrics;
-  services: {
-    failed_system_units: string[];
-    failed_user_units: string[];
-    services: ServiceStatus[];
-  };
-  network: {
-    tailscale_online: boolean;
-    tailscale_self_ip: string | null;
-    peers: TailscalePeer[];
-    exposures: ExposureEntry[];
-    mihomo_version: string | null;
-    mihomo_proxy_ok: boolean | null;
-  };
-  keepalive: {
-    enabled: boolean;
-    remote_host: string | null;
-    remote_service: string | null;
-    remote_active: boolean;
-    status_text: string;
-    recent_triggers: number;
-    local_steal_pct: number;
-    throttled_suspected: boolean;
-    last_spin_probe: SpinProbeResult | null;
-  };
-  storage: {
-    mounts: MountUsage[];
-    docker: {
-      running_containers: number;
-      total_containers: number;
-      images_size: string;
-      volumes_size: string;
-      reclaimable_hint: string;
-    } | null;
-    candidates: StorageCandidate[];
-    backup_freshness_hours: number | null;
-  };
+  services: ServicesReport;
+  network: NetworkExposureReport;
+  keepalive: KeepaliveReport;
+  storage: StorageReport;
   fleet: FleetNodeSnapshot[];
   alerts: AlertItem[];
 }

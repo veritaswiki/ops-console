@@ -1,0 +1,24 @@
+declare module "node:test" {
+  export function describe(
+    name: string,
+    fn: () => void | Promise<void>
+  ): Promise<void>;
+  export function it(
+    name: string,
+    fn: () => void | Promise<void>
+  ): Promise<void>;
+  export function afterEach(fn: () => void | Promise<void>): void;
+}
+
+declare module "node:assert/strict" {
+  const assert: {
+    equal<T>(actual: T, expected: T, message?: string): void;
+    deepEqual<T>(actual: T, expected: T, message?: string): void;
+    ok(value: unknown, message?: string): asserts value;
+    rejects(
+      block: () => Promise<unknown>,
+      error: (err: unknown) => boolean
+    ): Promise<void>;
+  };
+  export default assert;
+}
