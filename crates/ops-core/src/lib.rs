@@ -6,3 +6,5 @@ pub mod model;
 #[cfg(feature = "redact")]
 pub mod redact;
 pub mod telemetry;
+#[cfg(feature = "update")]
+pub mod update;

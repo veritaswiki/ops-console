@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-formal-release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate formal semver tag and Cargo workspace version
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag '$TAG' is not a formal stable semver tag (expected vMAJOR.MINOR.PATCH; pre-releases are excluded)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$CARGO_VER" != "$VERSION" ]; then
+            echo "::error::Cargo.toml workspace version ($CARGO_VER) does not match git tag ($VERSION)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck, test, and build embedded web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Enforce workspace Clippy lints & disallowed-methods
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace & architecture contract tests
+        run: cargo test --workspace --locked
+
+      - name: Build optimized release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package release bundle and incremental binary deltas
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          PREV_TAG="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" \
+              --jq '.[] | select((.draft | not) and (.prerelease | not)) | .tag_name' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | grep -Fxv "$TAG" \
+            | while read -r candidate; do
+                cand_ver="${candidate#v}"
+                highest="$(printf '%s\n%s\n' "$cand_ver" "$VERSION" | sort -V | tail -n1)"
+                if [ "$highest" = "$VERSION" ] && [ "$cand_ver" != "$VERSION" ]; then
+                  printf '%s\n' "$candidate"
+                fi
+              done \
+            | sort -V \
+            | tail -n1 || true
+          )"
+
+          PACK_ARGS=(
+            --version "$VERSION"
+            --tag "$TAG"
+            --platform "linux-x86_64"
+            --out-dir "dist-release"
+            --ops-console-bin "target/release/ops-console"
+            --ops-probe-bin "target/release/ops-probe"
+          )
+
+          if [ -n "$PREV_TAG" ]; then
+            echo "Found previous formal release: $PREV_TAG (generating incremental bsdiff40 deltas)"
+            mkdir -p prev-release
+            for comp in ops-console ops-probe; do
+              if gh release download "$PREV_TAG" -p "${comp}-linux-x86_64" -D prev-release 2>/dev/null; then
+                chmod +x "prev-release/${comp}-linux-x86_64"
+              elif gh release download "$PREV_TAG" -p "${comp}" -D prev-release 2>/dev/null; then
+                mv "prev-release/${comp}" "prev-release/${comp}-linux-x86_64"
+                chmod +x "prev-release/${comp}-linux-x86_64"
+              fi
+            done
+            PACK_ARGS+=(--prev-version "${PREV_TAG#v}")
+            if [ -f "prev-release/ops-console-linux-x86_64" ]; then
+              PACK_ARGS+=(--prev-ops-console-bin "prev-release/ops-console-linux-x86_64")
+            fi
+            if [ -f "prev-release/ops-probe-linux-x86_64" ]; then
+              PACK_ARGS+=(--prev-ops-probe-bin "prev-release/ops-probe-linux-x86_64")
+            fi
+          else
+            echo "No previous formal release found; packaging full release binaries only"
+          fi
+
+          ./target/release/ops-console pack-release "${PACK_ARGS[@]}"
+          ls -lh dist-release
+          (cd dist-release && sha256sum -c SHA256SUMS)
+
+      - name: Publish formal GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          else
+            gh release create "$TAG" dist-release/* \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes \
+              --latest
+          fi

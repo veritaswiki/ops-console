@@ -1,0 +1,18 @@
+[Unit]
+Description=Ops Console Formal Release Self-Update (Incremental Delta + Full Fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# System-scope default (matches deploy/ops-console.service).
+# For user-scope systemd (~/.config/systemd/user/ops-console-update.service) with binary at ~/.local/bin/ops-console:
+#   ExecStart=%h/.local/bin/ops-console self-update --user-service --restart-service ops-console.service
+#   (and omit ProtectSystem/ReadWritePaths in unprivileged --user units on Ubuntu 24.04+)
+ExecStart=/usr/local/bin/ops-console self-update --restart-service ops-console.service
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+UMask=0022
+ReadWritePaths=/usr/local/bin

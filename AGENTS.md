@@ -1,10 +1,10 @@
-# AGENTS.md — Ops Console v1.0.0
+# AGENTS.md — Ops Console v1.1.0
 
 ## Workspace Layout & Ownership
 
-- `crates/ops-core/`: Canonical SSOT crate — wire models (`model`), YAML config + `inventory.yaml` loader & validator (`config`), secret redaction (`redact`), Linux `/proc` / `df` / `systemctl` parsers (`telemetry`), and argv-only subprocess/SSH execution (`exec`).
-- `crates/ops-server/`: `ops-console` binary — Axum HTTP router (`api`), dual-cadence `SnapshotEngine` (`runtime`), pure alert evaluation (`alerts`), WAL SQLite store (`store`), concurrent read-only collectors (`collectors/*`), and `rust-embed` static UI.
-- `crates/ops-probe/`: `ops-probe` binary — edge heartbeat agent (`ops-core` with `default-features = false, features = ["exec"]`, single-threaded Tokio runtime, capped exponential backoff).
+- `crates/ops-core/`: Canonical SSOT crate — wire models (`model`), YAML config + `inventory.yaml` loader & validator (`config`), secret redaction (`redact`), Linux `/proc` / `df` / `systemctl` parsers (`telemetry`), argv-only subprocess/SSH execution (`exec`), and formal-release incremental delta self-update (`update`).
+- `crates/ops-server/`: `ops-console` binary — Axum HTTP router (`api`), dual-cadence `SnapshotEngine` (`runtime`), pure alert evaluation (`alerts`), WAL SQLite store (`store`), concurrent read-only collectors (`collectors/*`), `rust-embed` static UI, and `self-update` / `pack-release` CLI subcommands.
+- `crates/ops-probe/`: `ops-probe` binary — edge heartbeat agent (`ops-core` with `default-features = false, features = ["update"]`, single-threaded Tokio runtime, capped exponential backoff, and `self-update` CLI subcommand).
 - `web/`: Minimal 5-view React 19 + TypeScript + Vite SPA (`src/types.ts`, `src/api.ts`, `src/format.ts`, `src/components/Primitives.tsx`, `src/views/*`, and `test/*.test.ts`).
 - `docs/`: Architecture map (`docs/ARCHITECTURE.md`) and Architecture Decision Records (`docs/adr/`).
 

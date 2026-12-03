@@ -11,7 +11,7 @@ workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-ops-core = { path = "../ops-core", default-features = false, features = ["exec"] }
+ops-core = { path = "../ops-core", default-features = false, features = ["update"] }
 reqwest.workspace = true
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "time", "signal"] }
 tracing.workspace = true

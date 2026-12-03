@@ -3,9 +3,9 @@
 ## 1. Crate & Package Dependency Graph
 
 ```text
-crates/ops-core (SSOT: wire models, config/validation, redact, Linux telemetry, safe argv/SSH exec)
-  ├── crates/ops-probe (default-features = false, features = ["exec"]; current_thread Tokio runtime)
-  └── crates/ops-server (Axum API + rust-embed web/dist + WAL SQLite + SnapshotEngine + collectors)
+crates/ops-core (SSOT: wire models, config/validation, redact, Linux telemetry, safe argv/SSH exec, formal delta update)
+  ├── crates/ops-probe (default-features = false, features = ["update"]; current_thread Tokio runtime)
+  └── crates/ops-server (Axum API + rust-embed web/dist + WAL SQLite + SnapshotEngine + collectors + pack-release)
 web/ (React 19 + TypeScript + Vite SPA -> web/dist embedded into ops-server)
 ```
 
@@ -20,6 +20,7 @@ web/ (React 19 + TypeScript + Vite SPA -> web/dist embedded into ops-server)
 | Linux `/proc`, `df`, `systemctl` | `crates/ops-core/src/telemetry.rs` | `web/src/format.ts` | `telemetry::tests`, `web/test/format.test.ts` |
 | Subprocess & SSH Execution | `crates/ops-core/src/exec.rs` | — | `clippy.toml` `disallowed-methods` + `exec::tests` |
 | Secret Redaction | `crates/ops-core/src/redact.rs` | — | `redact::tests` |
+| Formal Release & Delta Self-Update | `crates/ops-core/src/update.rs` | — (strictly CLI-only, zero HTTP routes) | `update::tests`, `architecture_contracts` API guard |
 | 1. Fleet & Host | `collectors/{host,fleet}.rs`, `ops-probe` | `web/src/views/FleetView.tsx` | `fleet::tests`, `ops-probe` backoff tests |
 | 2. Services & Exposure | `collectors/{services,network}.rs` | `web/src/views/ServicesExposureView.tsx` | `services::tests`, `network::tests` |
 | 3. Keepalive & Steal | `collectors/{keepalive,host}.rs` | `web/src/views/KeepaliveView.tsx` | `keepalive::tests`, `api::trigger_spin_probe` |

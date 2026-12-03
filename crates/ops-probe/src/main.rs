@@ -1,11 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ops_core::exec::{run_cmd, shutdown_signal};
 use ops_core::model::ProbeHeartbeat;
 use ops_core::telemetry::{
     parse_df_output, parse_running_services, read_cpu_cores, read_hostname, read_loadavg,
     read_meminfo, read_uptime_secs,
+};
+use ops_core::update::{
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_REPO, SelfUpdateRequest, ServiceRestartSpec,
+    run_self_update,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,7 +22,7 @@ use tracing::{info, warn};
 struct Args {
     /// Ops Console server base URL (e.g. http://100.64.0.1:4320)
     #[arg(long, env = "OPS_SERVER_URL")]
-    server: String,
+    server: Option<String>,
 
     /// Node identifier matching inventory.yaml
     #[arg(long, env = "OPS_NODE_ID")]
@@ -43,6 +47,59 @@ struct Args {
     /// Send one heartbeat and exit (useful for cron/testing)
     #[arg(long, default_value_t = false)]
     once: bool,
+
+    #[command(subcommand)]
+    command: Option<ProbeCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum ProbeCommand {
+    /// Check or apply formal GitHub Release updates (incremental binary delta with full-binary fallback)
+    #[command(disable_version_flag = true)]
+    SelfUpdate(SelfUpdateArgs),
+}
+
+#[derive(Parser, Debug, Clone)]
+struct SelfUpdateArgs {
+    /// Check formal release availability without modifying the installed binary
+    #[arg(long, default_value_t = false)]
+    check: bool,
+
+    /// Pin to a specific formal release version/tag (drafts and pre-releases are rejected)
+    #[arg(long, visible_alias = "target-version", conflicts_with = "rollback")]
+    version: Option<String>,
+
+    /// Restore the previous `.bak` binary saved before the last self-update
+    #[arg(long, default_value_t = false, conflicts_with = "check")]
+    rollback: bool,
+
+    /// Override target binary path on disk (defaults to current executable)
+    #[arg(long)]
+    bin_path: Option<PathBuf>,
+
+    /// Optional systemd unit to restart after atomic binary swap (auto-rolls back if restart fails)
+    #[arg(long)]
+    restart_service: Option<String>,
+
+    /// Restart the systemd unit in `--user` scope instead of system scope
+    #[arg(long, default_value_t = false)]
+    user_service: bool,
+
+    /// GitHub `owner/name` repository hosting formal releases
+    #[arg(long, env = "OPS_UPDATE_REPO", default_value = DEFAULT_GITHUB_REPO)]
+    repo: String,
+
+    /// GitHub REST API base URL
+    #[arg(long, env = "OPS_UPDATE_API_BASE", default_value = DEFAULT_GITHUB_API_BASE)]
+    api_base: String,
+
+    /// Optional GitHub API token for higher rate limits
+    #[arg(long, env = "OPS_GITHUB_TOKEN")]
+    github_token: Option<String>,
+
+    /// Print structured JSON outcome to stdout
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +220,42 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(ProbeCommand::SelfUpdate(cmd)) = args.command {
+        let restart_service = cmd
+            .restart_service
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|unit| ServiceRestartSpec {
+                unit,
+                user_scope: cmd.user_service,
+            });
+        let github_token = cmd
+            .github_token
+            .or_else(|| std::env::var("GITHUB_TOKEN").ok());
+        let outcome = run_self_update(&SelfUpdateRequest {
+            component: "ops-probe".to_string(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            repo: cmd.repo,
+            api_base: cmd.api_base,
+            target_version: cmd.version,
+            check_only: cmd.check,
+            rollback: cmd.rollback,
+            bin_path: cmd.bin_path,
+            restart_service,
+            github_token,
+        })
+        .await?;
+        println!("{}", outcome.format_report("ops-probe", cmd.json)?);
+        return Ok(());
+    }
+
+    let Some(server) = args
+        .server
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        bail!("missing required --server <URL> or OPS_SERVER_URL environment variable");
+    };
     let token = resolve_probe_token(args.token, args.token_file.as_deref())?;
     let node_id = args
         .node_id
@@ -170,7 +263,7 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| read_hostname("unknown-node"));
 
-    let endpoint = format!("{}/api/probe/heartbeat", args.server.trim_end_matches('/'));
+    let endpoint = format!("{}/api/probe/heartbeat", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
@@ -258,5 +351,30 @@ mod tests {
         let mut b = BackoffState::new(1, 2);
         assert_eq!(b.on_success().as_secs(), 5);
         assert_eq!(b.on_failure().as_secs(), 5);
+    }
+
+    #[test]
+    fn cli_schema_allows_self_update_without_server_url() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+
+        let parsed = Args::try_parse_from([
+            "ops-probe",
+            "self-update",
+            "--check",
+            "--version",
+            "v1.1.0",
+            "--json",
+        ])
+        .expect("parse self-update without --server");
+        assert!(parsed.server.is_none());
+        assert!(matches!(
+            parsed.command,
+            Some(ProbeCommand::SelfUpdate(SelfUpdateArgs {
+                check: true,
+                json: true,
+                ..
+            }))
+        ));
     }
 }

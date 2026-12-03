@@ -1,0 +1,14 @@
+[Unit]
+Description=Ops Probe Formal Release Self-Update (Incremental Delta + Full Fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ops-probe self-update --restart-service ops-probe.service
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+UMask=0022
+ReadWritePaths=/usr/local/bin

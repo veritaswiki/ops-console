@@ -419,13 +419,32 @@ fn repository_enforces_exec_probe_footprint_and_ip_sanitization_invariants() {
         "ops-probe must depend on ops-core with default-features = false"
     );
 
-    // 3. Example config & systemd units must only contain loopback, RFC6598 Tailnet (100.64.x.x),
+    // 3. HTTP API surface must remain strictly read-only (zero self-update routes in api.rs).
+    let api_rs = std::fs::read_to_string(root.join("crates/ops-server/src/api.rs"))
+        .expect("read ops-server/src/api.rs");
+    for forbidden in [
+        "run_self_update",
+        "ops_core::update",
+        "self-update",
+        "self_update",
+    ] {
+        assert!(
+            !api_rs.contains(forbidden),
+            "crates/ops-server/src/api.rs must not expose self-update over HTTP (found '{forbidden}')"
+        );
+    }
+
+    // 4. Example config & systemd units must only contain loopback, RFC6598 Tailnet (100.64.x.x),
     //    or RFC5737 documentation IPs (192.0.2.x, 198.51.100.x, 203.0.113.x).
     let ipv4_re = Regex::new(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b").expect("ipv4 regex");
     for rel in [
         "ops-console.example.yaml",
         "deploy/ops-console.service",
+        "deploy/ops-console-update.service",
+        "deploy/ops-console-update.timer",
         "deploy/ops-probe.service",
+        "deploy/ops-probe-update.service",
+        "deploy/ops-probe-update.timer",
     ] {
         let raw = std::fs::read_to_string(root.join(rel)).expect("read config/service");
         for caps in ipv4_re.captures_iter(&raw) {

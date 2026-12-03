@@ -1,5 +1,4 @@
 /target
-/Cargo.lock
 /data/
 /ops-console.yaml
 /ops-console.local.yaml
