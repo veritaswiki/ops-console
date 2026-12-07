@@ -15,6 +15,7 @@
 3. **1-to-1 Rust ↔ TypeScript wire parity**: Any change to `crates/ops-core/src/model.rs` must update `web/src/types.ts`; `crates/ops-core/tests/architecture_contracts.rs` fails `cargo test` on any struct/field/enum drift.
 4. **Read-only & privacy defaults**: Keep `security.read_only = true` and `server.host = "127.0.0.1"` as defaults. Never commit real IPs, domains, emails, tokens, or personal paths; use `127.0.0.1`, `100.64.x.x`, `198.51.100.x`, `example.com` (verified by contract tests).
 5. **Build order**: Build `web/dist` (`npm --prefix web run build`) before `cargo build` / `cargo test` because `rust-embed` compiles `web/dist` into `ops-console`.
+6. **Zero prose comments**: Production code must contain zero human prose comments (`//`, `///`, `//!`, `/* */`, `#`); rely on self-explanatory naming, types, and structure, keeping ONLY machine-parsed compiler/L1 directives (`// SAFETY:`, `// INVARIANT:`, `// SLICE-SAFE:`, `// ASYNC-SYNC-OK:`, `@ts-*`, `SPDX`). Track `total_loc` and non-comment `code_sloc` separately during code-reduction accounting.
 
 ## Verification
 
